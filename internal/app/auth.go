@@ -1439,9 +1439,22 @@ func (a *App) replaceRecoveryCodesTx(ctx context.Context, tx *sql.Tx, uid string
 	return codes, nil
 }
 
+// recoveryDigest is the stored form of a recovery code: HMAC-SHA256 under
+// the recovery-code subkey of SECRET_KEY.
 func (a *App) recoveryDigest(code string) string {
+	return recoveryHMAC(secretSubkey(a.config().SecretKey, subkeyRecoveryCode), code)
+}
+
+// legacyRecoveryDigest is the digest codes issued before HKDF subkeys were
+// stored under (HMAC keyed with SECRET_KEY itself). It is only matched, never
+// written; those codes retire as they are used or regenerated.
+func (a *App) legacyRecoveryDigest(code string) string {
+	return recoveryHMAC([]byte(a.config().SecretKey), code)
+}
+
+func recoveryHMAC(key []byte, code string) string {
 	normal := strings.ToUpper(strings.NewReplacer("-", "", " ", "").Replace(code))
-	h := hmac.New(sha256.New, []byte(a.config().SecretKey))
+	h := hmac.New(sha256.New, key)
 	h.Write([]byte(normal))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -1485,8 +1498,10 @@ func (a *App) handleRecoveryLogin(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, 401, "Recovery Failed", "that recovery code is not valid or was already used")
 		return
 	}
+	// One code is consumed whichever digest it was stored under; the two
+	// digests use independent keys, so they cannot both match different rows.
 	result, err := tx.ExecContext(r.Context(), `UPDATE auth_recovery_codes SET used_at=now()
-		WHERE user_id=$1 AND code_hash=$2 AND used_at IS NULL`, uid, a.recoveryDigest(req.Code))
+		WHERE user_id=$1 AND code_hash IN ($2,$3) AND used_at IS NULL`, uid, a.recoveryDigest(req.Code), a.legacyRecoveryDigest(req.Code))
 	if err != nil {
 		writeProblem(w, 500, "Recovery Failed", err.Error())
 		return

@@ -147,7 +147,7 @@ rather than queued and then lost with the account.
 Saved compositions and Sent copies are sealed as
 
 ```
-"v2:" + base64( 0x02 | keyID(4) | nonce(12) | AES-256-GCM( plaintext ) )
+"v3:" + base64( 0x03 | keyID(4) | nonce(12) | AES-256-GCM( plaintext ) )
 ```
 
 with the purpose (`payload` or `sent`), owner id and row id as additional data.
@@ -164,6 +164,10 @@ readable again (Review, download, export). `payload_corrupt` means the key is
 right but the data is damaged or bound to a different row. The key is the same
 `SECRET_KEY` that seals account credentials, so keep it with database backups. A
 backup is not recoverable without both.
+
+The AES key is an HKDF-SHA256 subkey of `SECRET_KEY` (purpose
+`lullmail/secretbox/v3`). Entries sealed before that use the `"v2:"` prefix,
+format byte `0x02` and SHA-256(`SECRET_KEY`) as the key; they are still read.
 
 There is no key rotation yet. The key id in the format is what a keyring would
 use; until one exists, changing `SECRET_KEY` strands saved compositions in the

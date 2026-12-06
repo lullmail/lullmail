@@ -37,7 +37,7 @@ var setupNow = time.Now
 // purpose: a leaked SQL dump must not carry the means to unseal itself.
 func resolveSecretKey(cfg *Config) error {
 	if cfg.SecretKey != "" {
-		return nil
+		return validateSecretKey(cfg.SecretKey)
 	}
 	if cfg.DataDir == "" {
 		return nil
