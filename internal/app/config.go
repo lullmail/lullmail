@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -85,4 +86,13 @@ func loadConfig() *Config {
 		MicrosoftClientSecret: strings.TrimSpace(os.Getenv("MICROSOFT_CLIENT_SECRET")),
 		MicrosoftTenant:       envOr("MICROSOFT_TENANT", "common"),
 	}
+}
+
+// validateSecretKey refuses an operator-pinned SECRET_KEY too short to be a
+// key. It is checked at startup (resolveSecretKey), before anything is sealed.
+func validateSecretKey(key string) error {
+	if len(key) < minSecretKeyLen {
+		return fmt.Errorf("SECRET_KEY must be at least %d bytes (got %d); generate one with `openssl rand -hex 32`, or unset it to use the generated DATA_DIR/secret.key", minSecretKeyLen, len(key))
+	}
+	return nil
 }
