@@ -12,10 +12,12 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -305,10 +307,64 @@ func TestIntegrationGraphMailboxBindingVerifiesThroughTranslator(t *testing.T) {
 type fakeTranslatorAdapter struct {
 	scriptedMailAdapter
 	mailboxKey string
+	onKey      func() // runs inside GraphMailboxKey, e.g. a concurrent token refresh
 }
 
 func (a *fakeTranslatorAdapter) GraphMailboxKey(ctx context.Context) (string, error) {
+	if a.onKey != nil {
+		a.onKey()
+	}
 	return a.mailboxKey, nil
+}
+
+// A token refresh that rewrites the credential while the mailbox key is
+// being verified is transient (2026-12 review): binding retries once, and
+// only a credential that keeps changing fails.
+func TestIntegrationGraphMailboxBindingRetriesAfterAConcurrentRefresh(t *testing.T) {
+	p := newProductPG(t)
+	seedGraphAccount(t, p)
+	ctx := context.Background()
+	const mailboxKey = "me-mailbox-id-1"
+	p.cfg.MicrosoftClientID = "client-id"
+	p.cfg.MicrosoftClientSecret = "client-secret"
+	seal := func(access string) string {
+		tokenJSON := `{"access_token":"` + access + `","token_type":"Bearer","refresh_token":"refresh","expiry":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+		sealed, err := sealSecret(p.cfg, tokenJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sealed
+	}
+	if _, err := p.db.ExecContext(ctx, `UPDATE email_accounts SET cred_ciphertext=$1 WHERE mirror_account_id='graph-acct'`, seal("bearer-0")); err != nil {
+		t.Fatal(err)
+	}
+	refreshes := 0
+	limit := 1
+	refresh := func() {
+		if refreshes >= limit {
+			return
+		}
+		refreshes++
+		if _, err := p.db.ExecContext(ctx, `UPDATE email_accounts SET cred_ciphertext=$1 WHERE mirror_account_id='graph-acct'`, seal("bearer-"+strconv.Itoa(refreshes))); err != nil {
+			t.Error(err)
+		}
+	}
+	p.app.dial = func(ctx context.Context, acct mail.AccountID, cred mail.Credential) (mail.Adapter, func(), error) {
+		return &fakeTranslatorAdapter{mailboxKey: mailboxKey, onKey: refresh}, func() {}, nil
+	}
+	if err := p.app.bindGraphMailbox(ctx, p.uid, "graph-acct", mailboxKey); err != nil {
+		t.Fatalf("one concurrent refresh must be retried: %v", err)
+	}
+	if _, err := p.db.ExecContext(ctx, `UPDATE email_accounts SET graph_mailbox_key='' WHERE mirror_account_id='graph-acct'`); err != nil {
+		t.Fatal(err)
+	}
+	refreshes, limit = 0, 10
+	if err := p.app.bindGraphMailbox(ctx, p.uid, "graph-acct", mailboxKey); !errors.Is(err, errGraphSealChanged) {
+		t.Fatalf("a credential that keeps changing must fail: %v", err)
+	}
+	if refreshes != 2 {
+		t.Fatalf("binding attempts = %d, want exactly one retry", refreshes)
+	}
 }
 
 // The connect-time capture is the only product-side source of a verified

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -422,7 +423,19 @@ func (a *App) graphReferenceInventory(ctx context.Context, tx mail.HookTx, acct 
 // email_accounts), and every mirror-writing transaction takes the advisory
 // lock first — any other order here closes a lock cycle with account deletion
 // (docs/identity-stability.md §4).
+// errGraphSealChanged: the stored credential was rewritten (a token refresh)
+// between reading it and the binding transaction. Transient: retried once.
+var errGraphSealChanged = errors.New("Graph account credential changed during verification")
+
 func (a *App) bindGraphMailbox(ctx context.Context, uid string, acct mail.AccountID, expected string) error {
+	err := a.bindGraphMailboxOnce(ctx, uid, acct, expected)
+	if errors.Is(err, errGraphSealChanged) {
+		err = a.bindGraphMailboxOnce(ctx, uid, acct, expected)
+	}
+	return err
+}
+
+func (a *App) bindGraphMailboxOnce(ctx context.Context, uid string, acct mail.AccountID, expected string) error {
 	if expected == "" {
 		return fmt.Errorf("verified Graph mailbox key required")
 	}
@@ -468,8 +481,11 @@ func (a *App) bindGraphMailbox(ctx context.Context, uid string, acct mail.Accoun
 	if err := tx.QueryRowContext(ctx, `SELECT cred_ciphertext,graph_mailbox_key FROM email_accounts WHERE user_id=$1 AND mirror_account_id=$2 AND provider='graph' FOR UPDATE`, uid, string(acct)).Scan(&seal, &existing); err != nil {
 		return err
 	}
-	if seal != originalSeal || (existing != "" && existing != actual) {
+	if existing != "" && existing != actual {
 		return fmt.Errorf("Graph account binding changed during verification")
+	}
+	if seal != originalSeal {
+		return errGraphSealChanged
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE email_accounts SET graph_mailbox_key=$3 WHERE user_id=$1 AND mirror_account_id=$2`, uid, string(acct), actual); err != nil {
 		return err
