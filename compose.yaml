@@ -29,6 +29,11 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:-}
     volumes:
       - appdata:/app/data
+    # The entrypoint only needs to re-own DATA_DIR and drop to the app
+    # user; the server itself runs unprivileged and needs no capabilities.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_READ_SEARCH, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       db:
         condition: service_healthy

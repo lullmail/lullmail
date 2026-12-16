@@ -24,6 +24,10 @@ esac
 # does silently.
 chown lull:lull "$data_dir"
 chmod 0700 "$data_dir"
+# The app user's UID changed (100 -> 10001). The data dir is flat (key,
+# setup token, lock), so re-own only its direct entries, never following
+# links, so a volume written by an older image stays readable.
+find "$data_dir" -mindepth 1 -maxdepth 1 ! -user lull -exec chown -h lull:lull {} +
 
 export DATA_DIR="$data_dir"
 exec su-exec lull /app/lullmail "$@"
