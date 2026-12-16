@@ -4,7 +4,7 @@
 # Every base is pinned by digest (multi-arch index) so a rebuild is the build
 # that was reviewed. To bump: change the tag, then take the new index digest
 # from `docker buildx imagetools inspect <tag>`. The Go tag must match the
-# toolchain line in go.mod; GOTOOLCHAIN=local refuses a silent download.
+# go line in go.mod; GOTOOLCHAIN=local refuses a silent download.
 FROM --platform=$BUILDPLATFORM node:22-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75 AS dashboard
 WORKDIR /src/dashboard
 COPY dashboard/package.json dashboard/package-lock.json ./
