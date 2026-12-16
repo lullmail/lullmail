@@ -31,7 +31,7 @@ func legacyUnversioned(t *testing.T, key, plaintext string) string {
 // stored for. Repointing any field that decides where the password goes, or
 // moving the ciphertext to another row or owner, withholds the secret.
 func TestCredentialIsBoundToItsDestination(t *testing.T) {
-	cfg := &Config{SecretKey: strings.Repeat("ab", 32)}
+	cfg := &Config{SecretKey: strings.Repeat("ab", 32), BindSecrets: true}
 	b := testBinding()
 	sealed, err := sealCredential(cfg, b, "app-password")
 	if err != nil {
@@ -61,7 +61,7 @@ func TestCredentialIsBoundToItsDestination(t *testing.T) {
 			t.Errorf("%s changed: got %q legacy=%v err=%v, want errCredentialBinding", name, plain, legacy, err)
 		}
 	}
-	if _, _, err := openCredential(&Config{SecretKey: strings.Repeat("cd", 32)}, b, sealed); !errors.Is(err, errSealedKeyUnavailable) {
+	if _, _, err := openCredential(&Config{SecretKey: strings.Repeat("cd", 32), BindSecrets: true}, b, sealed); !errors.Is(err, errSealedKeyUnavailable) {
 		t.Fatalf("another key must report the key, not the binding: %v", err)
 	}
 }
@@ -69,7 +69,7 @@ func TestCredentialIsBoundToItsDestination(t *testing.T) {
 // Credentials written before binding still open (and say so, so the caller
 // re-seals them) until LULL_REQUIRE_BOUND_SECRETS is set.
 func TestUnboundCredentialsOpenAsLegacyUntilRefused(t *testing.T) {
-	cfg := &Config{SecretKey: strings.Repeat("ab", 32)}
+	cfg := &Config{SecretKey: strings.Repeat("ab", 32), BindSecrets: true}
 	b := testBinding()
 	v3unbound, err := sealSecret(cfg, "v3-password")
 	if err != nil {
@@ -101,7 +101,7 @@ func TestUnboundCredentialsOpenAsLegacyUntilRefused(t *testing.T) {
 // A value bound to another purpose or row never falls back to the unbound
 // reading, and outbox (v2) values are not credentials.
 func TestOpenOwnedDoesNotCrossPurposes(t *testing.T) {
-	cfg := &Config{SecretKey: strings.Repeat("ab", 32)}
+	cfg := &Config{SecretKey: strings.Repeat("ab", 32), BindSecrets: true}
 	totp, _ := sealOwned(cfg, sealPurposeTOTP, "u1", "", "JBSWY3DP")
 	if _, _, err := openOwned(cfg, sealPurposePasskey, "u1", "", totp); !errors.Is(err, errSealedInvalid) {
 		t.Fatalf("TOTP value opened as a passkey: %v", err)
@@ -115,6 +115,30 @@ func TestOpenOwnedDoesNotCrossPurposes(t *testing.T) {
 	}
 	if got, legacy, err := openOwned(cfg, sealPurposeTOTP, "u1", "", ""); got != "" || legacy || err != nil {
 		t.Fatalf("empty value: %q %v %v", got, legacy, err)
+	}
+}
+
+// Until reseal-secrets switches binding on, every write stays in the format
+// images from before binding read, so the deploy can be rolled back
+// (2026-12 review).
+func TestUnboundWritesUntilBindingIsSwitchedOn(t *testing.T) {
+	cfg := &Config{SecretKey: strings.Repeat("ab", 32)}
+	b := testBinding()
+	cred, err := sealCredential(cfg, b, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	totp, err := sealOwned(cfg, sealPurposeTOTP, "u1", "", "JBSWY3DP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, enc := range map[string]string{"credential": cred, "totp": totp} {
+		if _, err := openSecret(cfg, enc); err != nil {
+			t.Fatalf("%s written before binding must open the pre-binding way: %v", name, err)
+		}
+	}
+	if got, legacy, err := openCredential(cfg, b, cred); err != nil || !legacy || got != "pw" {
+		t.Fatalf("unbound credential through the bound reader: %q %v %v", got, legacy, err)
 	}
 }
 

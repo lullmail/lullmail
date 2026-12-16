@@ -14,6 +14,7 @@ type Config struct {
 	DatabaseURL           string
 	SecretKey             string
 	RequireBoundSecrets   bool // LULL_REQUIRE_BOUND_SECRETS: refuse unbound sealed values (credbox.go)
+	BindSecrets           bool // app_settings secrets_bound, set by reseal-secrets: write bound values
 	APIToken              string
 	UserEmail             string
 	PublicURL             string

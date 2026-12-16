@@ -283,29 +283,43 @@ func (a *App) oauthTokenAfterRejection(ctx context.Context, provider, account, a
 
 	// Token() reads the account before entering this lock. Reload it so a
 	// concurrent refresh cannot continue from the ciphertext it saw earlier.
+	// The lock is per process; a writer outside it (another replica during
+	// a cutover) can still win the compare-and-swap. Losing it once means
+	// reloading: the winner's token is usually fresh and is returned as is.
+	for attempt := 0; ; attempt++ {
+		cred, lost, err := a.refreshOAuthOnce(ctx, provider, account, address, rejected)
+		if !lost || attempt > 0 {
+			return cred, err
+		}
+	}
+}
+
+// refreshOAuthOnce loads, refreshes if needed, and compare-and-swaps the
+// stored token. lost reports a lost compare-and-swap.
+func (a *App) refreshOAuthOnce(ctx context.Context, provider, account, address, rejected string) (cred mail.Credential, lost bool, err error) {
 	row, err := loadCredRow(ctx, a.db, account)
 	if err != nil {
-		return mail.Credential{}, err
+		return mail.Credential{}, false, err
 	}
 	if row.Provider != provider {
-		return mail.Credential{}, fmt.Errorf("account provider changed during %s token refresh", provider)
+		return mail.Credential{}, false, fmt.Errorf("account provider changed during %s token refresh", provider)
 	}
-	sealed = row.Ciphertext
-	plain, legacy, err := openCredential(a.config(), row.credBinding, sealed)
+	sealed := row.Ciphertext
+	plain, _, err := openCredential(a.config(), row.credBinding, sealed)
 	if err != nil {
-		return mail.Credential{}, err
+		return mail.Credential{}, false, err
 	}
 	var token oauth2.Token
 	if err := json.Unmarshal([]byte(plain), &token); err != nil {
-		return mail.Credential{}, err
+		return mail.Credential{}, false, err
 	}
 	config, err := a.oauthConfig(provider)
 	if err != nil {
-		return mail.Credential{}, err
+		return mail.Credential{}, false, err
 	}
 	if rejected != "" && token.AccessToken == rejected {
 		if token.RefreshToken == "" {
-			return mail.Credential{}, fmt.Errorf("%s access token rejected and no refresh token remains: %w", provider, mail.ErrReauthRequired)
+			return mail.Credential{}, false, fmt.Errorf("%s access token rejected and no refresh token remains: %w", provider, mail.ErrReauthRequired)
 		}
 		// A server can reject a token before its recorded expiry. Only invalidate
 		// the exact rejected bearer; another request may already have replaced it.
@@ -315,34 +329,32 @@ func (a *App) oauthTokenAfterRejection(ctx context.Context, provider, account, a
 	if err != nil {
 		var retrieve *oauth2.RetrieveError
 		if errors.As(err, &retrieve) && retrieve.ErrorCode == "invalid_grant" {
-			return mail.Credential{}, fmt.Errorf("OAuth grant rejected: %w", mail.ErrReauthRequired)
+			return mail.Credential{}, false, fmt.Errorf("OAuth grant rejected: %w", mail.ErrReauthRequired)
 		}
-		return mail.Credential{}, err
+		return mail.Credential{}, false, err
 	}
 	if fresh.RefreshToken == "" {
 		fresh.RefreshToken = token.RefreshToken
 	}
-	// An unbound legacy token is re-sealed bound to its row even when the
-	// token itself did not change.
-	if legacy || fresh.AccessToken != token.AccessToken || fresh.RefreshToken != token.RefreshToken || !fresh.Expiry.Equal(token.Expiry) {
+	if fresh.AccessToken != token.AccessToken || fresh.RefreshToken != token.RefreshToken || !fresh.Expiry.Equal(token.Expiry) {
 		raw, _ := json.Marshal(fresh)
 		next, err := sealCredential(a.config(), row.credBinding, string(raw))
 		if err != nil {
-			return mail.Credential{}, err
+			return mail.Credential{}, false, err
 		}
 		result, err := a.db.ExecContext(ctx, `UPDATE email_accounts SET cred_ciphertext=$1 WHERE mirror_account_id=$2 AND cred_ciphertext=$3`, next, account, sealed)
 		if err != nil {
-			return mail.Credential{}, err
+			return mail.Credential{}, false, err
 		}
 		updated, err := result.RowsAffected()
 		if err != nil {
-			return mail.Credential{}, err
+			return mail.Credential{}, false, err
 		}
 		if updated != 1 {
-			return mail.Credential{}, fmt.Errorf("OAuth credential changed concurrently for account %s", account)
+			return mail.Credential{}, true, fmt.Errorf("OAuth credential changed concurrently for account %s", account)
 		}
 	}
-	return mail.Credential{Provider: mail.Provider(provider), Email: address, AccessToken: fresh.AccessToken}, nil
+	return mail.Credential{Provider: mail.Provider(provider), Email: address, AccessToken: fresh.AccessToken}, false, nil
 }
 
 // Gmail's published message-size budget for the media upload route, from

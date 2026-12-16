@@ -18,9 +18,12 @@ import (
 )
 
 type App struct {
-	cfg               *Config
-	pushClient        *http.Client
-	db                *sql.DB
+	cfg        *Config
+	pushClient *http.Client
+	db         *sql.DB
+	// secretsLock is the connection holding the shared secrets advisory
+	// lock for the process lifetime (cmd_secrets.go).
+	secretsLock       *sql.Conn
 	log               *slog.Logger
 	store             *mail.PgStore
 	eng               *mail.Engine

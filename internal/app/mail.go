@@ -106,10 +106,26 @@ func connectApp(cfg *Config) *App {
 		log.Printf("app: product migration failed — API disabled: %v", err)
 		return nil
 	}
+	// Refuses while a key rotation is staged or a maintenance command holds
+	// the database; otherwise holds the shared secrets lock for the
+	// process lifetime and decides whether new values are written bound.
+	secretsLock, err := secretsStartup(ctx, db, cfg)
+	if err != nil {
+		store.Close()
+		db.Close()
+		log.Printf("app: sealed-secrets check failed — API disabled: %v", err)
+		return nil
+	}
+	if cfg.BindSecrets {
+		log.Println("app: sealed secrets are bound to their rows")
+	} else {
+		log.Println("app: sealed secrets are not bound yet (run `lullmail reseal-secrets` to bind them)")
+	}
 
 	app := &App{
 		cfg:           cfg,
 		db:            db,
+		secretsLock:   secretsLock,
 		log:           slog.Default(),
 		store:         store,
 		eng:           newSyncEngine(store, cfg),

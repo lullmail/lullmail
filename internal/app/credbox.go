@@ -13,11 +13,14 @@ package app
 // of them changes the ciphertext no longer authenticates, so the secret is
 // never released toward a destination it was not stored for.
 //
-// Existing rows are upgraded two ways: lazily, the first time a credential is
-// read (openAccountCredential re-seals it bound to the row as it stands), and
-// in bulk by `lullmail reseal-secrets`. Once that has run, setting
-// LULL_REQUIRE_BOUND_SECRETS=1 refuses every unbound value, so an old
-// unbound ciphertext restored from a dump can no longer be planted.
+// Binding is switched on deliberately, not by deploying: until
+// `lullmail reseal-secrets` (or rotate-secret-key) has run, new values are
+// still written in the unbound format, so an older image can read everything
+// and the deploy can be rolled back. The reseal run binds every existing row
+// in one transaction and records app_settings secrets_bound=1; from then on
+// the server writes bound values only (cfg.BindSecrets) and there is no
+// image rollback. LULL_REQUIRE_BOUND_SECRETS=1 then refuses every unbound
+// value, so an old unbound ciphertext restored from a dump cannot be planted.
 
 import (
 	"context"
@@ -66,8 +69,13 @@ func (b credBinding) row() string {
 	}, "\x00")
 }
 
-// sealOwned seals a secret bound to (purpose, owner, row).
+// sealOwned seals a secret bound to (purpose, owner, row) once binding is
+// on (cfg.BindSecrets). Before that it writes the unbound format, which
+// every earlier image reads; openOwned accepts both.
 func sealOwned(cfg *Config, purpose, owner, row, plaintext string) (string, error) {
+	if cfg != nil && !cfg.BindSecrets {
+		return sealSecret(cfg, plaintext)
+	}
 	return sealBound(cfg, purpose, owner, row, plaintext)
 }
 
@@ -149,33 +157,12 @@ func loadCredRow(ctx context.Context, q queryRower, account string) (credRow, er
 	return scanCredRow(q.QueryRowContext(ctx, `SELECT `+credentialColumns+` FROM email_accounts WHERE mirror_account_id=$1`, account))
 }
 
-// openAccountCredential unseals the row's credential and, when it was still
-// in an unbound format, re-seals it bound to the row in place. The update is
-// a compare-and-swap on the old ciphertext and on every bound column, so a
-// row changed concurrently is left alone. A failed upgrade is logged and the
-// credential is still returned: the binding is retried on the next read.
-func (a *App) openAccountCredential(ctx context.Context, c credRow) (string, error) {
-	cfg := a.config()
-	plain, legacy, err := openCredential(cfg, c.credBinding, c.Ciphertext)
-	if err != nil || !legacy {
-		return plain, err
-	}
-	next, err := sealCredential(cfg, c.credBinding, plain)
-	if err != nil {
-		return plain, nil
-	}
-	if a.db != nil {
-		res, uerr := a.db.ExecContext(ctx, `UPDATE email_accounts SET cred_ciphertext=$1
-			WHERE mirror_account_id=$2 AND cred_ciphertext=$3 AND user_id::text=$4 AND provider=$5
-			  AND username=$6 AND host=$7 AND port=$8 AND smtp_host=$9 AND smtp_port=$10`,
-			next, c.Account, c.Ciphertext, c.UserID, c.Provider, c.Username, c.Host, c.Port, c.SMTPHost, c.SMTPPort)
-		if uerr != nil {
-			if a.log != nil {
-				a.log.Warn("credential binding upgrade failed", "account", c.Account, "err", uerr)
-			}
-		} else if n, _ := res.RowsAffected(); n == 1 && a.log != nil {
-			a.log.Info("credential re-sealed bound to its account", "account", c.Account)
-		}
-	}
-	return plain, nil
+// openAccountCredential unseals the row's credential. A bound credential
+// opens only for the destination it was sealed for. An unbound one is
+// accepted as is (unless LULL_REQUIRE_BOUND_SECRETS): binding happens in
+// `lullmail reseal-secrets`, never as a side effect of a read, so reading
+// never makes a deploy one-way.
+func (a *App) openAccountCredential(_ context.Context, c credRow) (string, error) {
+	plain, _, err := openCredential(a.config(), c.credBinding, c.Ciphertext)
+	return plain, err
 }

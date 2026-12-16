@@ -27,6 +27,9 @@ type oauthStateDriver struct {
 	ciphertext string
 	updates    int
 	forceZero  bool
+	// raceOnce, when set, is stored as the ciphertext just before the
+	// first update lands: a concurrent writer winning the CAS.
+	raceOnce string
 }
 
 type oauthStateConn struct{ driver *oauthStateDriver }
@@ -50,6 +53,9 @@ func (c *oauthStateConn) ExecContext(_ context.Context, query string, args []dri
 	}
 	c.driver.mu.Lock()
 	defer c.driver.mu.Unlock()
+	if c.driver.raceOnce != "" {
+		c.driver.ciphertext, c.driver.raceOnce = c.driver.raceOnce, ""
+	}
 	if c.driver.forceZero {
 		return driver.RowsAffected(0), nil
 	}
@@ -201,10 +207,12 @@ func TestOAuthRefreshSerializesCASAndPreservesRefreshToken(t *testing.T) {
 	if updates != 1 {
 		t.Fatalf("credential updates = %d, want 1", updates)
 	}
-	// The refreshed token is stored bound to its row, not unbound.
-	plain, legacy, err := openCredential(cfg, credBinding{Provider: "graph"}, stored)
-	if err != nil || legacy {
-		t.Fatalf("refreshed token: legacy=%v %v", legacy, err)
+	// Binding is not switched on (no reseal-secrets run): the refreshed
+	// token stays in the format every earlier image reads, so a deploy can
+	// still be rolled back.
+	plain, err := openSecret(cfg, stored)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var fresh oauth2.Token
 	if err := json.Unmarshal([]byte(plain), &fresh); err != nil {
@@ -264,6 +272,61 @@ func TestOAuthRefreshReturnsErrorWhenCASUpdatesNoRows(t *testing.T) {
 	state.mu.Unlock()
 	if stored != sealed || updates != 0 {
 		t.Fatalf("credential state changed after zero-row CAS: updates=%d", updates)
+	}
+}
+
+// Losing the refresh compare-and-swap to another writer (2026-12 review)
+// reloads once and returns the winner's fresh token instead of failing the
+// read.
+func TestOAuthRefreshReloadsAfterLosingTheCAS(t *testing.T) {
+	cfg := &Config{
+		SecretKey:             "0123456789abcdef0123456789abcdef",
+		MicrosoftClientID:     "client",
+		MicrosoftClientSecret: "secret",
+		MicrosoftTenant:       "common",
+	}
+	seal := func(tok oauth2.Token) string {
+		raw, err := json.Marshal(&tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sealTestCred(t, cfg, "graph", "", "", 0, string(raw))
+	}
+	sealed := seal(oauth2.Token{AccessToken: "expired-access", RefreshToken: "r1", TokenType: "Bearer", Expiry: time.Now().Add(-time.Hour)})
+	winner := seal(oauth2.Token{AccessToken: "winner-access", RefreshToken: "r2", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)})
+	state := &oauthStateDriver{ciphertext: sealed, raceOnce: winner}
+	driverName := fmt.Sprintf("lullmail-oauth-%d", oauthDriverID.Add(1))
+	sql.Register(driverName, state)
+	db, err := sql.Open(driverName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	var refreshes atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		refreshes.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"loser-access","refresh_token":"r1b","token_type":"Bearer","expires_in":3600}`)),
+		}, nil
+	})}
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, client)
+	a := &App{cfg: cfg, db: db}
+	cred, err := a.oauthToken(ctx, "graph", "account-1", "owner@example.com", sealed)
+	if err != nil {
+		t.Fatalf("lost CAS should reload, got %v", err)
+	}
+	if cred.AccessToken != "winner-access" {
+		t.Fatalf("access token = %q, want the concurrent winner's", cred.AccessToken)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("token endpoint calls = %d, want 1 (the reload reuses the winner's token)", refreshes.Load())
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.ciphertext != winner || state.updates != 0 {
+		t.Fatalf("the winner's credential must be kept: updates=%d", state.updates)
 	}
 }
 
