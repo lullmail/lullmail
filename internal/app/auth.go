@@ -901,7 +901,8 @@ func (a *App) verifyRegistration(w http.ResponseWriter, r *http.Request, kind st
 		writeProblem(w, 500, "Passkey Failed", err.Error())
 		return nil, err
 	}
-	sealed, err := sealSecret(a.config(), string(encoded))
+	id := base64.RawURLEncoding.EncodeToString(credential.ID)
+	sealed, err := sealOwned(a.config(), sealPurposePasskey, uid, id, string(encoded))
 	if err != nil {
 		writeProblem(w, 500, "Passkey Failed", err.Error())
 		return nil, err
@@ -911,7 +912,6 @@ func (a *App) verifyRegistration(w http.ResponseWriter, r *http.Request, kind st
 		name = "Passkey"
 	}
 	name = utf8Prefix(name, 80)
-	id := base64.RawURLEncoding.EncodeToString(credential.ID)
 	return &registrationProof{uid: uid, id: id, name: name, sealed: sealed}, nil
 }
 
@@ -1290,17 +1290,19 @@ func (a *App) loadWebUser(ctx context.Context, uid string) (*webUser, error) {
 			return nil, err
 		}
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT credential_ciphertext FROM auth_credentials WHERE user_id=$1 ORDER BY created_at`, uid)
+	rows, err := a.db.QueryContext(ctx, `SELECT id, credential_ciphertext FROM auth_credentials WHERE user_id=$1 ORDER BY created_at`, uid)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sealed string
-		if err := rows.Scan(&sealed); err != nil {
+		var id, sealed string
+		if err := rows.Scan(&id, &sealed); err != nil {
 			return nil, err
 		}
-		plain, err := openSecret(a.config(), sealed)
+		// An unbound passkey record is re-sealed bound on its next use
+		// (saveUsedCredential).
+		plain, _, err := openOwned(a.config(), sealPurposePasskey, uid, id, sealed)
 		if err != nil {
 			return nil, err
 		}
@@ -1326,11 +1328,11 @@ func (a *App) saveUsedCredential(ctx context.Context, uid string, credential *we
 	if err != nil {
 		return err
 	}
-	sealed, err := sealSecret(a.config(), string(data))
+	id := base64.RawURLEncoding.EncodeToString(credential.ID)
+	sealed, err := sealOwned(a.config(), sealPurposePasskey, uid, id, string(data))
 	if err != nil {
 		return err
 	}
-	id := base64.RawURLEncoding.EncodeToString(credential.ID)
 	result, err := a.db.ExecContext(ctx, `UPDATE auth_credentials SET credential_ciphertext=$1,last_used_at=now() WHERE id=$2 AND user_id=$3`, sealed, id, uid)
 	if err != nil {
 		return err
@@ -1617,7 +1619,7 @@ func (a *App) handleTOTPLogin(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, 401, "Sign In Failed", "invalid authenticator code")
 		return
 	}
-	plain, err := openSecret(a.config(), sealed)
+	plain, _, err := openOwned(a.config(), sealPurposeTOTP, uid, "", sealed)
 	if err != nil {
 		writeProblem(w, 500, "Sign In Failed", err.Error())
 		return
@@ -1902,7 +1904,7 @@ func (a *App) handleTOTPBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret)
-	sealed, err := sealSecret(a.config(), encoded)
+	sealed, err := sealOwned(a.config(), sealPurposeTOTP, uid, "", encoded)
 	if err != nil {
 		writeProblem(w, 500, "TOTP Failed", err.Error())
 		return
@@ -1954,7 +1956,7 @@ func (a *App) handleTOTPConfirm(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, 409, "TOTP Missing", "start setup again")
 		return
 	}
-	plain, err := openSecret(a.config(), sealed)
+	plain, _, err := openOwned(a.config(), sealPurposeTOTP, uid, "", sealed)
 	if err != nil {
 		writeProblem(w, 500, "TOTP Failed", err.Error())
 		return

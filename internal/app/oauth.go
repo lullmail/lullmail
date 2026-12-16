@@ -138,7 +138,9 @@ func (a *App) handleOAuthCallback(w http.ResponseWriter, r *http.Request, provid
 		return
 	}
 	raw, _ := json.Marshal(token)
-	sealed, err := sealSecret(a.config(), string(raw))
+	mirror := newID()
+	// Bound to the row exactly as the INSERT below writes it.
+	sealed, err := sealCredential(a.config(), credBinding{UserID: uid, Account: mirror, Provider: provider, Username: email}, string(raw))
 	if err != nil {
 		writeProblem(w, 500, "Encrypt Failed", err.Error())
 		return
@@ -160,7 +162,6 @@ func (a *App) handleOAuthCallback(w http.ResponseWriter, r *http.Request, provid
 		writeProblem(w, http.StatusConflict, "Already Connected", "that address is already connected")
 		return
 	}
-	mirror := newID()
 	a.accountOwnerMu.RLock()
 	defer a.accountOwnerMu.RUnlock()
 	// One transaction for both rows (audit 5 DATA-05): the mirror account
@@ -282,10 +283,15 @@ func (a *App) oauthTokenAfterRejection(ctx context.Context, provider, account, a
 
 	// Token() reads the account before entering this lock. Reload it so a
 	// concurrent refresh cannot continue from the ciphertext it saw earlier.
-	if err := a.db.QueryRowContext(ctx, `SELECT cred_ciphertext FROM email_accounts WHERE mirror_account_id=$1`, account).Scan(&sealed); err != nil {
+	row, err := loadCredRow(ctx, a.db, account)
+	if err != nil {
 		return mail.Credential{}, err
 	}
-	plain, err := openSecret(a.config(), sealed)
+	if row.Provider != provider {
+		return mail.Credential{}, fmt.Errorf("account provider changed during %s token refresh", provider)
+	}
+	sealed = row.Ciphertext
+	plain, legacy, err := openCredential(a.config(), row.credBinding, sealed)
 	if err != nil {
 		return mail.Credential{}, err
 	}
@@ -316,9 +322,11 @@ func (a *App) oauthTokenAfterRejection(ctx context.Context, provider, account, a
 	if fresh.RefreshToken == "" {
 		fresh.RefreshToken = token.RefreshToken
 	}
-	if fresh.AccessToken != token.AccessToken || fresh.RefreshToken != token.RefreshToken || !fresh.Expiry.Equal(token.Expiry) {
+	// An unbound legacy token is re-sealed bound to its row even when the
+	// token itself did not change.
+	if legacy || fresh.AccessToken != token.AccessToken || fresh.RefreshToken != token.RefreshToken || !fresh.Expiry.Equal(token.Expiry) {
 		raw, _ := json.Marshal(fresh)
-		next, err := sealSecret(a.config(), string(raw))
+		next, err := sealCredential(a.config(), row.credBinding, string(raw))
 		if err != nil {
 			return mail.Credential{}, err
 		}

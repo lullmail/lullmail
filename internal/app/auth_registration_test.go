@@ -94,8 +94,8 @@ func (c *registrationConn) QueryContext(_ context.Context, q string, _ []driver.
 		return &testRows{columns: []string{"user_id", "session_json"}, values: [][]driver.Value{{"owner-1", c.d.session}}}, nil
 	case strings.Contains(q, "SELECT id,webauthn_handle"):
 		return &testRows{columns: []string{"id", "webauthn_handle", "email", "display_name", "auth_epoch"}, values: [][]driver.Value{{"owner-1", []byte("test-user-id"), "owner@example.org", "Owner", int64(0)}}}, nil
-	case strings.Contains(q, "SELECT credential_ciphertext"):
-		return emptyRows("credential_ciphertext"), nil
+	case strings.Contains(q, "credential_ciphertext FROM auth_credentials"):
+		return emptyRows("id", "credential_ciphertext"), nil
 	case strings.Contains(q, "SELECT auth_epoch"):
 		return &testRows{columns: []string{"auth_epoch"}, values: [][]driver.Value{{int64(0)}}}, nil
 	case strings.Contains(q, "EXISTS(SELECT 1 FROM auth_credentials)"):

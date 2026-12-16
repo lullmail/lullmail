@@ -13,6 +13,7 @@ type Config struct {
 	Addr                  string
 	DatabaseURL           string
 	SecretKey             string
+	RequireBoundSecrets   bool // LULL_REQUIRE_BOUND_SECRETS: refuse unbound sealed values (credbox.go)
 	APIToken              string
 	UserEmail             string
 	PublicURL             string
@@ -64,12 +65,12 @@ func loadConfig() *Config {
 	if vapidSubject == "" && ownerEmail != "" {
 		vapidSubject = "mailto:" + ownerEmail
 	}
-	demo := strings.TrimSpace(os.Getenv("LULL_DEMO"))
 	return &Config{
-		Demo:                  demo == "1" || strings.EqualFold(demo, "true"),
+		Demo:                  envTrue("LULL_DEMO"),
 		Addr:                  addr,
 		DatabaseURL:           os.Getenv("DATABASE_URL"),
 		SecretKey:             strings.TrimSpace(os.Getenv("SECRET_KEY")),
+		RequireBoundSecrets:   envTrue("LULL_REQUIRE_BOUND_SECRETS"),
 		APIToken:              strings.TrimSpace(os.Getenv("LULL_TOKEN")),
 		UserEmail:             ownerEmail,
 		PublicURL:             publicURL,
@@ -95,4 +96,10 @@ func validateSecretKey(key string) error {
 		return fmt.Errorf("SECRET_KEY must be at least %d bytes (got %d); generate one with `openssl rand -hex 32`, or unset it to use the generated DATA_DIR/secret.key", minSecretKeyLen, len(key))
 	}
 	return nil
+}
+
+// envTrue reads a boolean switch: "1" or "true" (any case) enable it.
+func envTrue(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "1" || strings.EqualFold(v, "true")
 }

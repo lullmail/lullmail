@@ -196,10 +196,7 @@ func TestFullOwnerSealDrainsAndRetires(t *testing.T) {
 func TestAccountResolverUnderLifecycleGateWithPendingDeletion(t *testing.T) {
 	app := &App{db: openStepDB(t,
 		dbStep{kind: "query", rows: emptyRows("expr")},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-			values:  [][]driver.Value{{"imap", "a@x.com", "", "", int64(0), ""}},
-		}},
+		dbStep{kind: "query", rows: credTestRows("imap", "a@x.com", "", "", int64(0), "")},
 	)}
 	resolver := app.accountResolver()
 

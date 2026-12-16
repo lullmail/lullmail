@@ -12,7 +12,6 @@ package app
 
 import (
 	"context"
-	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -48,19 +47,10 @@ func providerApp(t *testing.T, provider string) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(token))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, provider, "", "", 0, string(token))
 	return &App{cfg: cfg, log: discardLogger(), db: openStepDB(t,
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-			values:  [][]driver.Value{{provider, "owner@example.com", "", "", int64(0), sealed}},
-		}},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"cred_ciphertext"},
-			values:  [][]driver.Value{{sealed}},
-		}},
+		dbStep{kind: "query", rows: credTestRows(provider, "owner@example.com", "", "", int64(0), sealed)},
+		dbStep{kind: "query", rows: credTestRows(provider, "owner@example.com", "", "", int64(0), sealed)},
 	)}
 }
 

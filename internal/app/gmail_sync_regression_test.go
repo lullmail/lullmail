@@ -30,12 +30,10 @@ func (c *gmailTokenConn) QueryContext(_ context.Context, query string, _ []drive
 	c.driver.mu.Lock()
 	defer c.driver.mu.Unlock()
 	switch {
-	case strings.Contains(query, "SELECT provider, address, username"):
-		return &testRows{columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"}, values: [][]driver.Value{{"gmail", "synthetic@example.invalid", "", "", int64(0), c.driver.ciphertext}}}, nil
 	case strings.Contains(query, "SELECT provider, address, cred_ciphertext"):
 		return &testRows{columns: []string{"provider", "address", "cred_ciphertext"}, values: [][]driver.Value{{"gmail", "synthetic@example.invalid", c.driver.ciphertext}}}, nil
 	default:
-		return &testRows{columns: []string{"cred_ciphertext"}, values: [][]driver.Value{{c.driver.ciphertext}}}, nil
+		return credTestRows("gmail", "synthetic@example.invalid", "", "", 0, c.driver.ciphertext), nil
 	}
 }
 
@@ -72,10 +70,7 @@ func gmailOAuthFixture(t *testing.T, expiry time.Time) (*App, *oauthStateDriver)
 	t.Helper()
 	cfg := &Config{SecretKey: "0123456789abcdef0123456789abcdef", GoogleClientID: "synthetic-client", GoogleClientSecret: "synthetic-secret"}
 	raw, _ := json.Marshal(oauth2.Token{AccessToken: "synthetic-old", RefreshToken: "synthetic-refresh", TokenType: "Bearer", Expiry: expiry})
-	sealed, err := sealSecret(cfg, string(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "gmail", "", "", 0, string(raw))
 	state := &oauthStateDriver{ciphertext: sealed}
 	name := fmt.Sprintf("gmail-refresh-%d", oauthDriverID.Add(1))
 	sql.Register(name, &gmailTokenDriver{state})

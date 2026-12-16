@@ -67,7 +67,7 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, 422, "Bad Subscription", "endpoint and browser keys are required")
 			return
 		}
-		sealed, err := sealSecret(a.config(), string(body))
+		sealed, err := sealOwned(a.config(), sealPurposePush, uid, endpointHash(subscription.Endpoint), string(body))
 		if err != nil {
 			writeProblem(w, 500, "Push Failed", err.Error())
 			return
@@ -101,7 +101,7 @@ func (a *App) sendPushForUser(ctx context.Context, uid string) {
 	if !a.pushConfigured() {
 		return
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT subscription_ciphertext FROM push_subscriptions WHERE user_id=$1`, uid)
+	rows, err := a.db.QueryContext(ctx, `SELECT endpoint_hash, subscription_ciphertext FROM push_subscriptions WHERE user_id=$1`, uid)
 	if err != nil {
 		return
 	}
@@ -111,11 +111,11 @@ func (a *App) sendPushForUser(ctx context.Context, uid string) {
 	}
 	var subs []saved
 	for rows.Next() {
-		var sealed string
-		if rows.Scan(&sealed) != nil {
+		var hash, sealed string
+		if rows.Scan(&hash, &sealed) != nil {
 			continue
 		}
-		plain, err := openSecret(a.config(), sealed)
+		plain, _, err := openOwned(a.config(), sealPurposePush, uid, hash, sealed)
 		if err != nil {
 			continue
 		}

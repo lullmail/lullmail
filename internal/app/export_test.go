@@ -37,10 +37,7 @@ func TestAccountExportFallsBackToMirrorWhenProviderUnreachable(t *testing.T) {
 				values:  [][]driver.Value{{"mirror-1", "user@example.com"}},
 			}},
 			dbStep{kind: "query", rows: emptyRows("id", "name")},
-			dbStep{kind: "query", rows: &testRows{
-				columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-				values:  [][]driver.Value{{"imap", "user@example.com", "user", "", int64(0), sealed}},
-			}},
+			dbStep{kind: "query", rows: credTestRows("imap", "user@example.com", "user", "", int64(0), sealed)},
 		),
 	}
 	w := httptest.NewRecorder()

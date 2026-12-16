@@ -46,8 +46,18 @@ func main() {
 			fmt.Fprintln(os.Stderr, "backfill-bodies:", err)
 			os.Exit(1)
 		}
+	case "reseal-secrets":
+		if err := app.ResealSecrets(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "reseal-secrets:", err)
+			os.Exit(1)
+		}
+	case "rotate-secret-key":
+		if err := app.RotateSecretKey(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "rotate-secret-key:", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintln(os.Stderr, "usage: lullmail [serve|migrate|backfill-bodies|repair-scans]")
+		fmt.Fprintln(os.Stderr, "usage: lullmail [serve|migrate|backfill-bodies|repair-scans|reseal-secrets|rotate-secret-key]")
 		os.Exit(2)
 	}
 }

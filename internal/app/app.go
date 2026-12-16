@@ -528,23 +528,20 @@ func (a *App) accountExportLifecycle(next http.Handler) http.Handler {
 }
 
 func (a *App) Token(ctx context.Context, acct mail.AccountID) (mail.Credential, error) {
-	var provider, address, username, host, ciphertext string
-	var port int
-	err := a.db.QueryRowContext(ctx,
-		`SELECT provider, address, username, host, port, cred_ciphertext
-		 FROM email_accounts WHERE mirror_account_id = $1`, string(acct),
-	).Scan(&provider, &address, &username, &host, &port, &ciphertext)
+	row, err := loadCredRow(ctx, a.db, string(acct))
 	if err != nil {
 		return mail.Credential{}, err
 	}
-	if provider == "gmail" || provider == "graph" {
-		return a.oauthToken(ctx, provider, string(acct), address, ciphertext)
+	if row.Provider == "gmail" || row.Provider == "graph" {
+		return a.oauthToken(ctx, row.Provider, string(acct), row.Address, row.Ciphertext)
 	}
-	password, err := openSecret(a.config(), ciphertext)
+	// The credential only opens for the host, port and username it was
+	// stored for, so a row repointed at another server yields no password.
+	password, err := a.openAccountCredential(ctx, row)
 	if err != nil {
-		return mail.Credential{}, fmt.Errorf("stored credential could not be unsealed (was SECRET_KEY changed? reconnect the account): %w", err)
+		return mail.Credential{}, fmt.Errorf("stored credential could not be unsealed (was SECRET_KEY changed or the account row altered? reconnect the account): %w", err)
 	}
-	return storedCredential(mail.Provider(provider), address, username, password, host, port), nil
+	return storedCredential(mail.Provider(row.Provider), row.Address, row.Username, password, row.Host, row.Port), nil
 }
 
 func storedCredential(provider mail.Provider, address, username, secret, host string, port int) mail.Credential {
@@ -610,20 +607,21 @@ func (a *App) accountResolver() mail.Resolver {
 // SMTPFor resolves an account to its outbound sender: same host as IMAP,
 // port 587 STARTTLS, unless the account overrides it.
 func (a *App) SMTPFor(ctx context.Context, acct mail.AccountID) (*mail.Sender, mail.Address, bool) {
-	var address, username, host, ciphertext, smtpHost, displayName string
-	var smtpPort int
-	err := a.db.QueryRowContext(ctx,
-		`SELECT ea.address, ea.username, ea.host, ea.cred_ciphertext, ea.smtp_host, ea.smtp_port, u.display_name
-		 FROM email_accounts ea JOIN users u ON u.id = ea.user_id
-		 WHERE ea.mirror_account_id = $1`, string(acct),
-	).Scan(&address, &username, &host, &ciphertext, &smtpHost, &smtpPort, &displayName)
+	row, err := loadCredRow(ctx, a.db, string(acct))
 	if err != nil {
 		return nil, mail.Address{}, false
 	}
-	password, err := openSecret(a.config(), ciphertext)
+	var displayName string
+	if err := a.db.QueryRowContext(ctx, `SELECT display_name FROM users WHERE id::text=$1`, row.UserID).Scan(&displayName); err != nil {
+		return nil, mail.Address{}, false
+	}
+	// Bound to smtp_host/smtp_port as well: a repointed submission host
+	// fails authentication and nothing is sent.
+	password, err := a.openAccountCredential(ctx, row)
 	if err != nil || password == "" {
 		return nil, mail.Address{}, false
 	}
+	address, username, host, smtpHost, smtpPort := row.Address, row.Username, row.Host, row.SMTPHost, row.SMTPPort
 	if smtpHost == "" {
 		smtpHost = host
 	}

@@ -41,7 +41,7 @@ func (c *oauthStateConn) Begin() (driver.Tx, error) { return nil, errors.New("no
 func (c *oauthStateConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 	c.driver.mu.Lock()
 	defer c.driver.mu.Unlock()
-	return &testRows{columns: []string{"cred_ciphertext"}, values: [][]driver.Value{{c.driver.ciphertext}}}, nil
+	return credTestRows("graph", "owner@example.com", "", "", 0, c.driver.ciphertext), nil
 }
 
 func (c *oauthStateConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -150,10 +150,7 @@ func TestOAuthRefreshSerializesCASAndPreservesRefreshToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(raw))
 	state := &oauthStateDriver{ciphertext: sealed}
 	driverName := fmt.Sprintf("lullmail-oauth-%d", oauthDriverID.Add(1))
 	sql.Register(driverName, state)
@@ -204,9 +201,10 @@ func TestOAuthRefreshSerializesCASAndPreservesRefreshToken(t *testing.T) {
 	if updates != 1 {
 		t.Fatalf("credential updates = %d, want 1", updates)
 	}
-	plain, err := openSecret(cfg, stored)
-	if err != nil {
-		t.Fatal(err)
+	// The refreshed token is stored bound to its row, not unbound.
+	plain, legacy, err := openCredential(cfg, credBinding{Provider: "graph"}, stored)
+	if err != nil || legacy {
+		t.Fatalf("refreshed token: legacy=%v %v", legacy, err)
 	}
 	var fresh oauth2.Token
 	if err := json.Unmarshal([]byte(plain), &fresh); err != nil {
@@ -234,10 +232,7 @@ func TestOAuthRefreshReturnsErrorWhenCASUpdatesNoRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(raw))
 	state := &oauthStateDriver{ciphertext: sealed, forceZero: true}
 	driverName := fmt.Sprintf("lullmail-oauth-%d", oauthDriverID.Add(1))
 	sql.Register(driverName, state)
@@ -287,20 +282,11 @@ func TestGraphReplyThreadsThroughCreateReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(token))
-	if err != nil {
-		t.Fatal(err)
-	}
-	credRow := &testRows{
-		columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-		values:  [][]driver.Value{{"graph", "owner@example.com", "", "", int64(0), sealed}},
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(token))
+	credRow := credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)
 	a := &App{cfg: cfg, log: discardLogger(), db: openStepDB(t,
 		dbStep{kind: "query", rows: credRow},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"cred_ciphertext"},
-			values:  [][]driver.Value{{sealed}},
-		}},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
 	)}
 
 	type call struct {
@@ -383,19 +369,10 @@ func TestGraphFreshSendUsesSendMailWithoutCustomHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(token))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(token))
 	a := &App{cfg: cfg, log: discardLogger(), db: openStepDB(t,
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-			values:  [][]driver.Value{{"graph", "owner@example.com", "", "", int64(0), sealed}},
-		}},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"cred_ciphertext"},
-			values:  [][]driver.Value{{sealed}},
-		}},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
 	)}
 
 	var mu sync.Mutex
@@ -443,19 +420,10 @@ func TestGraphFreshSendWithLargeAttachmentUsesUploadSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(token))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(token))
 	a := &App{cfg: cfg, log: discardLogger(), db: openStepDB(t,
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-			values:  [][]driver.Value{{"graph", "owner@example.com", "", "", int64(0), sealed}},
-		}},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"cred_ciphertext"},
-			values:  [][]driver.Value{{sealed}},
-		}},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
 	)}
 
 	big := make([]byte, graphAttachmentMax+1)
@@ -590,19 +558,10 @@ func TestGraphUploadFailureDeletesDraftAndIsTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := sealSecret(cfg, string(token))
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := sealTestCred(t, cfg, "graph", "", "", 0, string(token))
 	a := &App{cfg: cfg, log: discardLogger(), db: openStepDB(t,
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"provider", "address", "username", "host", "port", "cred_ciphertext"},
-			values:  [][]driver.Value{{"graph", "owner@example.com", "", "", int64(0), sealed}},
-		}},
-		dbStep{kind: "query", rows: &testRows{
-			columns: []string{"cred_ciphertext"},
-			values:  [][]driver.Value{{sealed}},
-		}},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
+		dbStep{kind: "query", rows: credTestRows("graph", "owner@example.com", "", "", int64(0), sealed)},
 	)}
 
 	var mu sync.Mutex

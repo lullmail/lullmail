@@ -288,15 +288,12 @@ func TestOutboxSentFilingPreservesIntegratedAccountCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	credential, err := sealSecret(cfg, "synthetic-test-credential")
-	if err != nil {
-		t.Fatal(err)
-	}
+	credential := sealTestCred(t, cfg, "imap", "sender", "synthetic.invalid", 993, "synthetic-test-credential")
 	db, script := openOutboxSteps(t, nil,
 		dbStep{kind: "query", rows: &testRows{columns: []string{"id", "owner", "account", "sent"}, values: [][]driver.Value{{"job", "owner-1", "mirror-1", sent}}}},
 		dbStep{kind: "query", rows: &testRows{columns: []string{"mailbox"}, values: [][]driver.Value{{"sent-box"}}}},
 		dbStep{kind: "query", rows: &testRows{columns: []string{"owned"}, values: [][]driver.Value{{true}}}},
-		dbStep{kind: "query", rows: &testRows{columns: []string{"provider", "address", "username", "host", "port", "ciphertext"}, values: [][]driver.Value{{"imap", "sender@example.test", "sender", "synthetic.invalid", int64(993), credential}}}},
+		dbStep{kind: "query", rows: credTestRows("imap", "sender@example.test", "sender", "synthetic.invalid", 993, credential)},
 		dbStep{kind: "exec"},
 	)
 	a := &App{cfg: cfg, db: db, log: discardLogger()}

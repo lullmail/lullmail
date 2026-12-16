@@ -90,19 +90,19 @@ func TestPushClaimsPerSubscriptionAndRetriesOnlyFailures(t *testing.T) {
 	})}
 	subA := subscriptionJSON(t, "https://push-a.example.test/")
 	subB := subscriptionJSON(t, "https://push-b.example.test/")
-	sealedA, err := sealSecret(cfg, subA)
+	sealedA, err := sealOwned(cfg, sealPurposePush, "owner-1", "hash-a", subA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealedB, err := sealSecret(cfg, subB)
+	sealedB, err := sealOwned(cfg, sealPurposePush, "owner-1", "hash-b", subB)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	subsStep := func() dbStep {
 		return dbStep{kind: "query", rows: &testRows{
-			columns: []string{"subscription_ciphertext"},
-			values:  [][]driver.Value{{sealedA}, {sealedB}},
+			columns: []string{"endpoint_hash", "subscription_ciphertext"},
+			values:  [][]driver.Value{{"hash-a", sealedA}, {"hash-b", sealedB}},
 		}}
 	}
 	messageStep := func() dbStep {

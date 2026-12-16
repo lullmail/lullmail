@@ -241,13 +241,18 @@ func (a *App) createAccount(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusConflict, "Already Connected", "that address is already connected")
 		return
 	}
-	ciphertext, err := sealSecret(a.config(), req.Password)
+	mirrorID := newID()
+	// Bound to every column that decides where the secret is sent, exactly
+	// as the INSERT below writes them.
+	ciphertext, err := sealCredential(a.config(), credBinding{
+		UserID: uid, Account: mirrorID, Provider: req.Provider, Username: req.Username,
+		Host: req.Host, Port: req.Port, SMTPHost: req.SMTPHost, SMTPPort: req.SMTPPort,
+	}, req.Password)
 	if err != nil {
 		writeProblem(w, http.StatusInternalServerError, "Encrypt Failed", err.Error())
 		return
 	}
 
-	mirrorID := newID()
 	a.accountOwnerMu.RLock()
 	defer a.accountOwnerMu.RUnlock()
 	tx, err := a.db.BeginTx(r.Context(), nil)
