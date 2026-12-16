@@ -292,8 +292,18 @@ func (a *App) requireAgent(next http.Handler) http.Handler {
 		// handlers — otherwise every agent request silently acts as the
 		// installation's first user instead of the user who minted it.
 		ctx := context.WithValue(r.Context(), authContextKey{}, auth.uid)
+		ctx = context.WithValue(ctx, agentRequestKey{}, true)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// agentRequestKey marks a request authenticated by an agent token rather
+// than a browser session.
+type agentRequestKey struct{}
+
+func isAgentRequest(ctx context.Context) bool {
+	v, _ := ctx.Value(agentRequestKey{}).(bool)
+	return v
 }
 
 func (a *App) mountAgentTokens(mux *http.ServeMux) {

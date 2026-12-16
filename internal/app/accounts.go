@@ -209,13 +209,13 @@ func (a *App) createAccount(w http.ResponseWriter, r *http.Request) {
 	resolve := newResolver()
 	adapter, release, err := resolve(r.Context(), "verify", cred)
 	if err != nil {
-		writeProblem(w, http.StatusBadGateway, "Connect Failed", err.Error())
+		writeProblem(w, http.StatusBadGateway, "Connect Failed", a.connectErrorDetail(r, "connect", err))
 		return
 	}
 	boxes, err := adapter.Mailboxes(r.Context())
 	release()
 	if err != nil {
-		writeProblem(w, http.StatusBadGateway, "Mailboxes Failed", err.Error())
+		writeProblem(w, http.StatusBadGateway, "Mailboxes Failed", a.connectErrorDetail(r, "mailboxes", err))
 		return
 	}
 	roleCount := 0
@@ -1092,4 +1092,20 @@ func newID() string {
 	b := make([]byte, 16)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// connectErrorDetail is the problem detail for a failed account connect.
+// The signed-in owner sees the dial/login error, which is what makes a typo
+// fixable. An agent token gets a fixed message instead: the raw error would
+// make POST /accounts a probe that reports which host:port pairs on the
+// server's networks answer, and how (2026-12 audit L-6). The detail is
+// still logged for the owner.
+func (a *App) connectErrorDetail(r *http.Request, step string, err error) string {
+	if !isAgentRequest(r.Context()) {
+		return err.Error()
+	}
+	if a.log != nil {
+		a.log.Warn("agent account connect failed", "step", step, "err", err)
+	}
+	return "could not connect and sign in with these settings; check the host, port and credentials"
 }
