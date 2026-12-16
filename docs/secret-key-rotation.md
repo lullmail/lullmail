@@ -78,6 +78,22 @@ Safety properties:
   already under the target key, then installs the key.
 - **Neither command ever creates a key.** If no key is found they fail,
   rather than starting a fresh installation.
+- **The database records which key it is sealed under** (a 4-byte
+  fingerprint, the same one every sealed value already carries). A server
+  configured with any other key refuses to start. This is what stops a
+  server that still has the old `SECRET_KEY` pinned after a rotation.
+- **The server re-reads `DATA_DIR/secret.key` after taking its lock**, so a
+  rotation that finished while the server was starting does not leave it
+  on the old key.
+- **The server watches its lock.** A session lock can vanish without
+  notice: a Postgres restart, a terminated backend, or an idle timeout. The
+  server checks the lock every 30 seconds. If it was lost, the server
+  re-takes it and confirms that the binding state and the key fingerprint
+  did not change. Otherwise, or if it cannot re-take the lock, it exits
+  non-zero so the supervisor restarts it under the current key. Every
+  refused start also exits non-zero.
+- **A commit whose acknowledgement is lost is reported as "may have
+  committed".** Re-running the same command is always safe.
 
 ### Running the commands
 
@@ -89,10 +105,13 @@ app user (UID 10001) and the key file stays readable by the app. An
 your own container and image names:
 
 ```sh
-APP=<app container>; IMAGE=$(docker inspect -f '{{.Config.Image}}' "$APP")
+APP=<app container>
+IMAGE=$(docker inspect -f '{{.Image}}' "$APP")   # the image ID the app runs, not a tag that may have moved
 NET=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$APP" | awk '{print $1}')
-DBURL=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$APP" | sed -n 's/^DATABASE_URL=//p')
-run() { docker run --rm -i --volumes-from "$APP" --network "$NET" -e DATABASE_URL="$DBURL" "$IMAGE" "$@"; }
+# DATABASE_URL, a pinned SECRET_KEY and an overridden DATA_DIR come from the
+# app's own environment, through an env file so no secret is on a command line.
+appenv() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$APP" | grep -E '^(DATABASE_URL|SECRET_KEY|DATA_DIR)='; }
+run() { docker run --rm -i --volumes-from "$APP" --network "$NET" --env-file <(appenv) "$IMAGE" "$@"; }
 docker stop "$APP"
 run reseal-secrets --dry-run
 ```
