@@ -196,6 +196,36 @@ Unresolved findings for this repository from the ChatGPT-led audit series.
   cleanup sweep — the one user-visible behavior change, regression-
   proven both directions.
 
+## 2026-12 security audit (L-2, L-3, L-5, L-6, L-7) - FIXED in code; operator steps and two owner calls remain
+
+- **L-2 (credentials not bound to their row): fixed.** Credentials are
+  sealed bound to the owner, the account, and every field that decides
+  where the secret goes. Passkeys, TOTP and push subscriptions are bound to
+  their row. Unbound values upgrade lazily, or all at once through
+  `lullmail reseal-secrets`; `LULL_REQUIRE_BOUND_SECRETS=1` then refuses
+  them. `lullmail rotate-secret-key` re-keys everything. See
+  `docs/secret-key-rotation.md`.
+- **L-3 (go1.26.11, x/net v0.62.0): fixed.** All modules are on
+  toolchain go1.26.12 and x/net v0.64.0, and the Dockerfile bases are
+  pinned by digest. govulncheck is clean on all three modules.
+- **L-5 (image UID 100): fixed.** The app now runs as fixed UID 10001. The
+  entrypoint re-owns existing DATA_DIR entries.
+- **L-6 (agent account management): partial.** Agent tokens now get a
+  generic connect error. The remainder is an owner decision: should account
+  connect and delete stay under `mail:act` (as the MCP `connect_account`
+  and `delete_account` tools expect), become session-only, or get a fifth
+  scope? `docs/agent-tokens-contract.md` currently rules out a fifth scope.
+- **L-7 (container privileges): partial.** `compose.yaml` drops every
+  capability except the five the entrypoint needs and sets
+  no-new-privileges. Not fixed in code:
+  - `read_only` root filesystem: not done, because it has not been
+    verified with the server.
+  - `POSTGRES_PASSWORD` in the app environment: this comes from the deploy
+    tooling, not the image.
+- **Build-time npm advisories (css-what, semver; dashboard and site):** not
+  fixed. `npm audit fix` hits peer-dependency conflicts, so these are left
+  for a dependency refresh.
+
 ## SEND-CONFIRM-01 - FIXED (owner decision recorded 2026-10-07)
 
 **Known-ambiguous sends did not ask again before an edited draft could send a second copy**

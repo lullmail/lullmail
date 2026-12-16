@@ -26,3 +26,6 @@ go.work
 data/
 
 # --- GPT-web audit working dir ---
+
+# Tool and package caches kept inside a worktree.
+/.cache/
