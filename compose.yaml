@@ -27,6 +27,8 @@ services:
       LULL_TOKEN: ${LULL_TOKEN:-}
       LULL_USER_EMAIL: ${LULL_USER_EMAIL:-}
       PUBLIC_URL: ${PUBLIC_URL:-}
+      # 1 after `lullmail reseal-secrets`: refuse unbound sealed values.
+      LULL_REQUIRE_BOUND_SECRETS: ${LULL_REQUIRE_BOUND_SECRETS:-}
     volumes:
       - appdata:/app/data
     # The entrypoint only needs to re-own DATA_DIR and drop to the app
