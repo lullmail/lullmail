@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/neutron-build/neutron/mail"
 )
@@ -35,13 +36,13 @@ func storedCiphertext(t *testing.T, p productPG, mirror string) string {
 
 // startSecrets runs the server's startup check against the product
 // database and releases its lock at the end of the test.
-func startSecrets(t *testing.T, p productPG, cfg *Config) (*sql.Conn, error) {
+func startSecrets(t *testing.T, p productPG, cfg *Config) (*secretsGuard, error) {
 	t.Helper()
-	conn, err := secretsStartup(context.Background(), p.db, cfg)
-	if conn != nil {
-		t.Cleanup(func() { releaseSecretsLock(conn) })
+	g, err := secretsStartup(context.Background(), p.db, cfg)
+	if g != nil {
+		t.Cleanup(g.release)
 	}
-	return conn, err
+	return g, err
 }
 
 // L-2 and the 2026-12 review: reads never re-seal (the deploy stays
@@ -66,7 +67,7 @@ func TestPGBindingIsExplicitAndRefusesRepoint(t *testing.T) {
 		t.Fatal("a read re-sealed the credential: the deploy would no longer roll back")
 	}
 
-	releaseSecretsLock(server) // the app stops before the reseal
+	server.release() // the app stops before the reseal
 	st, err := resealDB(ctx, p.db, newResealer(p.cfg, p.cfg), false)
 	if err != nil || st.Changed["email_accounts"] != 1 {
 		t.Fatalf("reseal: %+v %v", st, err)
@@ -184,8 +185,8 @@ func TestPGSecretsStartupGates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second server: %v", err)
 	}
-	releaseSecretsLock(server)
-	releaseSecretsLock(second)
+	server.release()
+	second.release()
 
 	// A maintenance command holding the lock blocks startup.
 	locked := make(chan struct{})
@@ -407,6 +408,15 @@ func TestPGRotatePinnedFromStdinAndNoKeyCreation(t *testing.T) {
 	if !credOpensUnder(t, p, newKey, "acct-cmd") {
 		t.Fatal("pinned rotation from stdin did not re-seal")
 	}
+	// A server still configured with the old pinned key must refuse: no
+	// staged file exists in pinned mode, the fingerprint is the guard.
+	if _, err := startSecrets(t, p, &Config{SecretKey: oldKey}); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("server with the pre-rotation pinned key: %v", err)
+	}
+	t.Setenv("SECRET_KEY", newKey)
+	if _, err := startSecrets(t, p, &Config{SecretKey: newKey}); err != nil {
+		t.Fatalf("server with the new pinned key: %v", err)
+	}
 
 	dir := rotateEnv(t, "")
 	if err := ResealSecrets(nil); err == nil || !strings.Contains(err.Error(), "refusing to create a key") {
@@ -418,5 +428,166 @@ func TestPGRotatePinnedFromStdinAndNoKeyCreation(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Fatalf("a maintenance command created %v in DATA_DIR", entries)
+	}
+}
+
+// A rotation that installs a new key between the server loading its key and
+// taking the lock: the server re-reads the key file under the lock and
+// starts on the new key instead of sealing under the old one.
+func TestPGServerRereadsTheKeyUnderTheLock(t *testing.T) {
+	p := newProductPG(t)
+	oldKey := strings.Repeat("ab", 32)
+	dir := rotateEnv(t, oldKey)
+	seedCredAccount(t, p, "acct-cmd", "me@example.com", legacyUnversioned(t, oldKey, "pw"))
+	loaded := &Config{SecretKey: oldKey, DataDir: dir} // loaded before the rotation
+	if err := rotateSecretKey(nil, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	installed := readKey(t, filepath.Join(dir, "secret.key"))
+	if _, err := startSecrets(t, p, loaded); err != nil {
+		t.Fatalf("startup after a concurrent rotation: %v", err)
+	}
+	if loaded.SecretKey != installed || !loaded.BindSecrets {
+		t.Fatal("the server kept the pre-rotation key")
+	}
+}
+
+// A staged file identical to the installed key is a finished rotation: the
+// command removes it and says so; so does the server at startup.
+func TestPGStagedKeyEqualToTheInstalledKeyIsRemoved(t *testing.T) {
+	p := newProductPG(t)
+	key := strings.Repeat("ab", 32)
+	dir := rotateEnv(t, key)
+	staged := filepath.Join(dir, stagedKeyName)
+	if err := writeKeyFileExcl(staged, key); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := rotateSecretKey(nil, nil, &out); err != nil || !strings.Contains(out.String(), "removed") {
+		t.Fatalf("stale staged key: %v %q", err, out.String())
+	}
+	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("stale staged key kept")
+	}
+	if readKey(t, filepath.Join(dir, "secret.key")) != key {
+		t.Fatal("secret.key changed")
+	}
+	if err := writeKeyFileExcl(staged, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startSecrets(t, p, &Config{SecretKey: key, DataDir: dir}); err != nil {
+		t.Fatalf("server with a stale staged key: %v", err)
+	}
+	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("server kept the stale staged key")
+	}
+}
+
+func backendPID(t *testing.T, g *secretsGuard) int {
+	t.Helper()
+	var pid int
+	if err := g.conn.QueryRowContext(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func terminate(t *testing.T, p productPG, pid int) {
+	t.Helper()
+	var ok bool
+	if err := p.db.QueryRowContext(context.Background(), `SELECT pg_terminate_backend($1)`, pid).Scan(&ok); err != nil || !ok {
+		t.Fatalf("terminate backend %d: %v %v", pid, ok, err)
+	}
+	// Termination is a signal; wait until the backend (and its locks) is gone.
+	for i := 0; i < 200; i++ {
+		var alive bool
+		if err := p.db.QueryRowContext(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)`, pid).Scan(&alive); err == nil && !alive {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("backend %d did not exit", pid)
+}
+
+// The lock can vanish (here: pg_terminate_backend). The watchdog re-takes
+// it when nothing changed; when a reseal or rotation ran in the gap, or the
+// lock cannot be re-taken, it reports a fatal error.
+func TestPGSecretsGuardSurvivesOrStopsAfterLosingTheLock(t *testing.T) {
+	p := newProductPG(t)
+	ctx := context.Background()
+	seedCredAccount(t, p, "acct-a", "me@example.com", legacyUnversioned(t, p.cfg.SecretKey, "pw"))
+	g, err := startSecrets(t, p, p.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.check(ctx); err != nil {
+		t.Fatalf("healthy guard: %v", err)
+	}
+
+	terminate(t, p, backendPID(t, g))
+	if err := g.check(ctx); err != nil {
+		t.Fatalf("lost lock with unchanged state must be re-taken: %v", err)
+	}
+	if held, err := g.lockHeld(ctx); err != nil || !held {
+		t.Fatalf("lock not held after re-take: %v %v", held, err)
+	}
+
+	// Lost while a maintenance command holds it: cannot be re-taken.
+	terminate(t, p, backendPID(t, g))
+	locked, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- withSecretsLock(ctx, p.db, func(*sql.Conn) error { close(locked); <-release; return nil })
+	}()
+	<-locked
+	if err := g.check(ctx); err == nil || !strings.Contains(err.Error(), "not re-taken") {
+		t.Fatalf("lock held by a command: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// Lost, and a reseal committed in the gap: the state changed.
+	g2, err := startSecrets(t, p, p.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminate(t, p, backendPID(t, g2))
+	if _, err := resealDB(ctx, p.db, newResealer(p.cfg, p.cfg), false); err != nil {
+		t.Fatalf("reseal while the only server lost its lock: %v", err)
+	}
+	if err := g2.check(ctx); err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("state changed while the lock was lost: %v", err)
+	}
+
+	// The watch loop turns a failed check into an exit.
+	g3, err := startSecrets(t, p, p.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCfg := *p.cfg
+	newCfg.SecretKey = strings.Repeat("9f", 32)
+	terminate(t, p, backendPID(t, g3))
+	if _, err := resealDB(ctx, p.db, newResealer(p.cfg, &newCfg), false); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	oldExit, oldInterval := secretsGuardExit, secretsWatchInterval
+	secretsGuardExit, secretsWatchInterval = func(err error) { exited <- err }, 10*time.Millisecond
+	t.Cleanup(func() { secretsGuardExit, secretsWatchInterval = oldExit, oldInterval })
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go g3.watch(wctx)
+	select {
+	case err := <-exited:
+		if !strings.Contains(err.Error(), "changed") {
+			t.Fatalf("exit reason: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watchdog did not stop the process after a rotation in the gap")
+	}
+	// And a fresh start with the old key is refused by the fingerprint.
+	if _, err := startSecrets(t, p, p.cfg); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("restart with the pre-rotation key: %v", err)
 	}
 }

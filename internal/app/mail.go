@@ -109,7 +109,7 @@ func connectApp(cfg *Config) *App {
 	// Refuses while a key rotation is staged or a maintenance command holds
 	// the database; otherwise holds the shared secrets lock for the
 	// process lifetime and decides whether new values are written bound.
-	secretsLock, err := secretsStartup(ctx, db, cfg)
+	secrets, err := secretsStartup(ctx, db, cfg)
 	if err != nil {
 		store.Close()
 		db.Close()
@@ -125,7 +125,7 @@ func connectApp(cfg *Config) *App {
 	app := &App{
 		cfg:           cfg,
 		db:            db,
-		secretsLock:   secretsLock,
+		secrets:       secrets,
 		log:           slog.Default(),
 		store:         store,
 		eng:           newSyncEngine(store, cfg),
@@ -219,6 +219,9 @@ func (a *App) startBackground(ctx context.Context) {
 	// synchronously ahead of ListenAndServe so the sweep can never race
 	// a live build from this process (audit OPS-01).
 	sweepStaleExportTemps()
+	if a.secrets != nil {
+		a.launch("secrets-guard", a.secrets.watch)
+	}
 	a.launch("sync-scheduler", func(ctx context.Context) {
 		_ = a.sched.Run(ctx)
 	})

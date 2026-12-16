@@ -21,9 +21,9 @@ type App struct {
 	cfg        *Config
 	pushClient *http.Client
 	db         *sql.DB
-	// secretsLock is the connection holding the shared secrets advisory
-	// lock for the process lifetime (cmd_secrets.go).
-	secretsLock       *sql.Conn
+	// secrets holds the shared secrets advisory lock for the process
+	// lifetime and watches it (secrets_guard.go).
+	secrets           *secretsGuard
 	log               *slog.Logger
 	store             *mail.PgStore
 	eng               *mail.Engine

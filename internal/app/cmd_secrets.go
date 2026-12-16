@@ -268,6 +268,11 @@ func resealAll(ctx context.Context, tx *sql.Tx, r resealer) (resealStats, error)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings (key,value) VALUES ($1,'1') ON CONFLICT (key) DO UPDATE SET value='1'`, secretsBoundSetting); err != nil {
 		return st, err
 	}
+	// The key every value is now sealed under: a server configured with
+	// any other key refuses to start (secrets_guard.go).
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value=excluded.value`, secretKeyIDSetting, keyFingerprint(r.newCfg)); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 
@@ -300,8 +305,16 @@ func resealConn(ctx context.Context, conn *sql.Conn, r resealer, dryRun bool) (r
 	if err != nil || dryRun {
 		return st, err
 	}
-	return st, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return st, fmt.Errorf("%w: %v", errCommitUnknown, err)
+	}
+	return st, nil
 }
+
+// errCommitUnknown: COMMIT was sent but its outcome is unknown (for example
+// the connection dropped before the acknowledgement). The change may have
+// committed.
+var errCommitUnknown = errors.New("the commit's outcome is unknown; it may have committed")
 
 // resealDB takes the secrets lock and re-seals in one transaction.
 func resealDB(ctx context.Context, db *sql.DB, r resealer, dryRun bool) (st resealStats, err error) {
@@ -372,6 +385,9 @@ func ResealSecrets(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	st, err := resealDB(ctx, db, newResealer(cfg, cfg), *dryRun)
+	if errors.Is(err, errCommitUnknown) {
+		return fmt.Errorf("%w; re-run reseal-secrets, which is idempotent, to make sure", err)
+	}
 	if err != nil {
 		return fmt.Errorf("no changes committed: %w", err)
 	}
@@ -426,7 +442,16 @@ func rotateSecretKey(args []string, stdin io.Reader, stdout io.Writer) error {
 		case err == nil:
 			stagedKey = strings.TrimSpace(string(raw))
 			if err := checkHexKey(stagedKey); err != nil {
-				return fmt.Errorf("staged key %s is malformed (%v); it was never used if a dry run with the current key passes, so delete it and re-run", stagedKeyName, err)
+				return fmt.Errorf("DATA_DIR/%[1]s is malformed (%[2]v). Keys are validated before they are staged, so this is a write cut short by a crash, before the database was touched, and nothing is sealed under it. Move it aside (mv %[1]s %[1]s.bad in DATA_DIR) and re-run: the preflight checks that every value still opens under the current key before anything is written", stagedKeyName, err)
+			}
+			if stagedKey == cfg.SecretKey {
+				// The install (a rename) finished but the file came back,
+				// e.g. restored from a copy: it is the live key already.
+				if err := os.Remove(staged); err != nil {
+					return err
+				}
+				fmt.Fprintf(stdout, "rotate-secret-key: removed DATA_DIR/%s, identical to the installed key (that rotation had finished); re-run to rotate again\n", stagedKeyName)
+				return nil
 			}
 			if requested != "" && requested != stagedKey {
 				return fmt.Errorf("an unfinished rotation is staged in DATA_DIR/%s and differs from --new-key-file; re-run without --new-key-file to finish it (the database may already be sealed under the staged key)", stagedKeyName)
@@ -479,6 +504,12 @@ func rotateSecretKey(args []string, stdin io.Reader, stdout io.Writer) error {
 			}
 		}
 		if st, err = resealConn(ctx, conn, r, false); err != nil {
+			if errors.Is(err, errCommitUnknown) {
+				if pinned {
+					return fmt.Errorf("%w under the new key; re-run rotate-secret-key with the same --new-key-file to finish (values already moved are skipped)", err)
+				}
+				return fmt.Errorf("%w under the staged key, which is kept in DATA_DIR/%s; re-run rotate-secret-key to finish", err, stagedKeyName)
+			}
 			return fmt.Errorf("re-seal failed and was rolled back; the database is unchanged and the target key stays staged: %w", err)
 		}
 		return nil
@@ -564,68 +595,6 @@ func syncDir(dir string) error {
 	}
 	defer d.Close()
 	return d.Sync()
-}
-
-// secretsStartup is the server's side of the contract, run once the schema
-// is current. It refuses to start while a rotation is staged or a
-// maintenance command holds the lock, takes the shared lock for the
-// process lifetime (returned connection), reads whether binding is on, and
-// enforces LULL_REQUIRE_BOUND_SECRETS with a count instead of failing
-// sign-ins one by one later.
-func secretsStartup(ctx context.Context, db *sql.DB, cfg *Config) (*sql.Conn, error) {
-	if cfg.DataDir != "" && strings.TrimSpace(os.Getenv("SECRET_KEY")) == "" {
-		if _, err := os.Stat(filepath.Join(cfg.DataDir, stagedKeyName)); err == nil {
-			return nil, fmt.Errorf("an unfinished key rotation is staged in DATA_DIR/%s: run `lullmail rotate-secret-key` (no arguments) to finish it before starting the server", stagedKeyName)
-		}
-	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var ok bool
-	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock_shared($1)`, secretsLockKey).Scan(&ok); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if !ok {
-		conn.Close()
-		return nil, errors.New("a secrets maintenance command (reseal-secrets or rotate-secret-key) is running against this database")
-	}
-	if err := secretsStartupChecks(ctx, conn, cfg); err != nil {
-		releaseSecretsLock(conn)
-		return nil, err
-	}
-	return conn, nil
-}
-
-func secretsStartupChecks(ctx context.Context, conn *sql.Conn, cfg *Config) error {
-	var bound string
-	err := conn.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key=$1`, secretsBoundSetting).Scan(&bound)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	cfg.BindSecrets = bound == "1"
-	if !cfg.RequireBoundSecrets {
-		return nil
-	}
-	if !cfg.BindSecrets {
-		return errors.New("LULL_REQUIRE_BOUND_SECRETS is set but this database was never bound: run `lullmail reseal-secrets` first, or unset it")
-	}
-	unbound, err := countUnbound(ctx, conn, cfg)
-	if err != nil {
-		return err
-	}
-	if unbound > 0 {
-		return fmt.Errorf("LULL_REQUIRE_BOUND_SECRETS is set but %d stored value(s) are unbound (restored from an older dump?): stop, run `lullmail reseal-secrets`, then start again", unbound)
-	}
-	return nil
-}
-
-// releaseSecretsLock drops the server's shared lock. Closing a *sql.Conn
-// only returns it to the pool, where a session lock would live on.
-func releaseSecretsLock(conn *sql.Conn) {
-	conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock_shared($1)`, secretsLockKey)
-	conn.Close()
 }
 
 // countUnbound counts row-owned values still in an unbound format.
