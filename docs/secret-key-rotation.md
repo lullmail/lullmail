@@ -95,6 +95,27 @@ Safety properties:
 - **A commit whose acknowledgement is lost is reported as "may have
   committed".** Re-running the same command is always safe.
 
+The first start of a version with the fingerprint records it, but only if
+the database holds no sealed values or the configured key opens at least
+one of them. With the wrong key it refuses and records nothing. If a server
+refuses with "does not match" and you are **sure** the configured key is the
+right one (for example, the record came from a misconfigured start),
+clear the record and start again:
+
+```sql
+DELETE FROM app_settings WHERE key='secret_key_id';
+```
+
+Never do this to get past a rotation. After a rotation, "does not match"
+means the server has the old key.
+
+**Restart policy required.** Because of the lock watch, a Postgres outage
+longer than a check makes the server exit instead of waiting: it cannot
+re-take the lock. Run it under a restart policy (`restart:
+unless-stopped`, as in `compose.yaml`, or the supervisor's equivalent), and
+it comes back once Postgres does. A refused start exits non-zero for the
+same reason.
+
 ### Running the commands
 
 Run the commands with the same image, environment (`DATABASE_URL`,

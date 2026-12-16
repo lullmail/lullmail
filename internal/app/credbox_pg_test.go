@@ -591,3 +591,35 @@ func TestPGSecretsGuardSurvivesOrStopsAfterLosingTheLock(t *testing.T) {
 		t.Fatalf("restart with the pre-rotation key: %v", err)
 	}
 }
+
+// The fingerprint recorded on the first start of this version must be the
+// right key's: a wrong key with sealed data present is refused and records
+// nothing; a fresh database records the key; the mismatch error names the
+// recovery.
+func TestPGFirstStartRecordsOnlyAKeyThatOpensTheData(t *testing.T) {
+	p := newProductPG(t)
+	ctx := context.Background()
+	if _, err := startSecrets(t, p, p.cfg); err != nil {
+		t.Fatalf("fresh database: %v", err)
+	}
+	_, stored, err := readSealingState(ctx, p.db)
+	if err != nil || stored != keyFingerprint(p.cfg) {
+		t.Fatalf("fresh database must record the key: %q %v", stored, err)
+	}
+
+	p2 := newProductPG(t)
+	seedCredAccount(t, p2, "acct-a", "me@example.com", legacyUnversioned(t, p2.cfg.SecretKey, "pw"))
+	wrong := &Config{SecretKey: strings.Repeat("ee", 32)}
+	if _, err := startSecrets(t, p2, wrong); err == nil || !strings.Contains(err.Error(), "opens none of the 1 sealed values") {
+		t.Fatalf("wrong key on first start: %v", err)
+	}
+	if _, stored, _ := readSealingState(ctx, p2.db); stored != "" {
+		t.Fatalf("a wrong key was recorded: %q", stored)
+	}
+	if _, err := startSecrets(t, p2, p2.cfg); err != nil {
+		t.Fatalf("the right key after a refused wrong one: %v", err)
+	}
+	if _, err := startSecrets(t, p2, wrong); err == nil || !strings.Contains(err.Error(), "DELETE FROM app_settings WHERE key='secret_key_id'") {
+		t.Fatalf("mismatch must name the recovery: %v", err)
+	}
+}

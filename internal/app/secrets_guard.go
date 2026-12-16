@@ -138,17 +138,28 @@ func (g *secretsGuard) startupChecks(ctx context.Context, cfg *Config) error {
 		return errNoSecretKey
 	}
 	mine := keyFingerprint(cfg)
-	// The first server of an installation (or the first since upgrading)
-	// records the key; later ones must match it.
-	if _, err := g.conn.ExecContext(ctx, `INSERT INTO app_settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING`, secretKeyIDSetting, mine); err != nil {
+	_, stored, err := readSealingState(ctx, g.conn)
+	if err != nil {
 		return err
+	}
+	if stored == "" {
+		// The first server of an installation (or the first since
+		// upgrading) records its key, but only a key that demonstrably
+		// opens what is stored: recording a wrong key would lock out the
+		// right one.
+		if err := keyOpensStoredValues(ctx, g.conn, cfg); err != nil {
+			return err
+		}
+		if _, err := g.conn.ExecContext(ctx, `INSERT INTO app_settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING`, secretKeyIDSetting, mine); err != nil {
+			return err
+		}
 	}
 	bound, stored, err := readSealingState(ctx, g.conn)
 	if err != nil {
 		return err
 	}
 	if stored != mine {
-		return fmt.Errorf("SECRET_KEY does not match the key this database is sealed under (stored fingerprint %s, configured key %s): a rotation installed another key, or the wrong key is configured", stored, mine)
+		return fmt.Errorf("SECRET_KEY does not match the key this database is sealed under (stored fingerprint %s, configured key %s): a rotation installed another key, or the wrong key is configured. Only if you are sure the configured key is the right one, clear the record with `DELETE FROM app_settings WHERE key='%s'` and start again", stored, mine, secretKeyIDSetting)
 	}
 	cfg.BindSecrets = bound
 	g.bound, g.fingerprint = bound, stored
@@ -166,6 +177,32 @@ func (g *secretsGuard) startupChecks(ctx context.Context, cfg *Config) error {
 		return fmt.Errorf("LULL_REQUIRE_BOUND_SECRETS is set but %d stored value(s) are unbound (restored from an older dump?): stop, run `lullmail reseal-secrets`, then start again", unbound)
 	}
 	return nil
+}
+
+// keyOpensStoredValues succeeds when the database holds no sealed values,
+// or when at least one of them opens under cfg's key.
+func keyOpensStoredValues(ctx context.Context, q rowQuerier, cfg *Config) error {
+	items, err := collectSealed(ctx, q)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	lax := *cfg
+	lax.RequireBoundSecrets = false
+	for _, it := range items {
+		var err error
+		if it.bound {
+			_, err = openBound(&lax, it.purpose, it.owner, it.row, it.enc)
+		} else {
+			_, _, err = openOwned(&lax, it.purpose, it.owner, it.row, it.enc)
+		}
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("SECRET_KEY opens none of the %d sealed values in this database: the wrong key is configured (check SECRET_KEY, or that DATA_DIR is the app's volume holding the original secret.key). Nothing was recorded", len(items))
 }
 
 // lockHeld reports whether this guard's backend still holds the shared lock.
